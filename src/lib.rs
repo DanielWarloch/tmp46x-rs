@@ -1,5 +1,15 @@
-//! A platform agnostic Rust driver for TMP468, based on the
-//! [`embedded-hal`](https://github.com/rust-embedded/embedded-hal) traits.
+//! A platform-agnostic Rust driver for the Texas Instruments **TMP468**
+//! 9-channel (1 local + 8 remote), high-accuracy temperature sensor, built on
+//! the [`embedded-hal`](https://github.com/rust-embedded/embedded-hal) I2C
+//! traits.
+//!
+//! The device is accessed over I2C/SMBus using 16-bit big-endian registers.
+//! Temperatures use a 13-bit, 0.0625 °C/LSB two's-complement format (the value
+//! sits in bits 15:3). Per-remote-channel η-factor and offset corrections are
+//! supported.
+//!
+//! Both a blocking [`TMP468`] and an async [`AsyncTMP468`] driver are generated
+//! from the same source via the `sync` / `async` cargo features.
 
 #![no_std]
 #![macro_use]
@@ -20,22 +30,51 @@ use embedded_hal_async::i2c::ErrorType as AsyncErrorType;
 #[cfg(feature = "async")]
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 
-/// TMP468 Possible I2C Addresses
-#[derive(Debug, Clone, Copy, Default)]
+/// Default 7-bit I2C address (`ADD` pin tied to GND).
+pub const DEFAULT_ADDRESS: u8 = TMP468Address::Gnd as u8;
+
+/// Manufacturer ID returned by register `0xFE` (revision-independent).
+pub const MANUFACTURER_ID: u16 = 0x5449;
+/// Device ID returned by register `0xFF`. The most-significant byte encodes the
+/// silicon revision (`0x04` for the first release), so compare the low 12 bits
+/// (`id & 0x0FFF == 0x0468`) for a revision-independent match.
+pub const DEVICE_ID: u16 = 0x0468;
+
+/// Selectable 7-bit I2C addresses, chosen by the `ADD` pin connection
+/// (datasheet Table 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 #[repr(u8)]
 pub enum TMP468Address {
+    /// `ADD` pin connected to GND.
     #[default]
-    Ox48 = 0x48, // ADD Pin connected to GND
-    Ox49 = 0x49, // ADD Pin connected to V+
-    Ox4A = 0x4A, // ADD Pin connected to SDA
-    Ox4B = 0x4B, // ADD Pin connected to SCL
+    Gnd = 0x48,
+    /// `ADD` pin connected to V+.
+    VPlus = 0x49,
+    /// `ADD` pin connected to SDA.
+    Sda = 0x4A,
+    /// `ADD` pin connected to SCL.
+    Scl = 0x4B,
 }
 
-const TMP468_PRODUCT_ID: u16 = 0x55;
+impl From<TMP468Address> for u8 {
+    fn from(addr: TMP468Address) -> u8 {
+        addr as u8
+    }
+}
 
-/// Registers of the TMP468 sensor.
+/// Number of temperature channels: 1 local + 8 remote.
+pub const CHANNEL_COUNT: usize = 9;
+
+/// Temperature LSB weight in degrees Celsius (13-bit format, bits 15:3).
+const TEMP_LSB_C: f32 = 0.0625;
+
+/// Registers of the TMP468 sensor (complete pointer map from the datasheet).
+///
+/// Not every entry is referenced by the driver; the full map is kept for
+/// reference and future use.
 #[cfg(any(feature = "async", feature = "sync"))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Register {
     LocalTemp = 0x00,
@@ -55,71 +94,44 @@ enum Register {
     ThermHysteresis = 0x38,
     LocalTempLimit1 = 0x39,
     LocalTempLimit2 = 0x3A,
+    // Per remote channel the block is 8 registers wide:
+    // offset, n-factor, THERM limit, THERM2 limit (channel N at base + (N-1)*8).
     RemoteTemp1Offset = 0x40,
-    RemoteTemp1Compensation = 0x41,
+    RemoteTemp1NFactor = 0x41,
     RemoteTemp1Limit1 = 0x42,
     RemoteTemp1Limit2 = 0x43,
     RemoteTemp2Offset = 0x48,
-    RemoteTemp2Compensation = 0x49,
+    RemoteTemp2NFactor = 0x49,
     RemoteTemp2Limit1 = 0x4A,
     RemoteTemp2Limit2 = 0x4B,
     RemoteTemp3Offset = 0x50,
-    RemoteTemp3Compensation = 0x51,
+    RemoteTemp3NFactor = 0x51,
     RemoteTemp3Limit1 = 0x52,
     RemoteTemp3Limit2 = 0x53,
     RemoteTemp4Offset = 0x58,
-    RemoteTemp4Compensation = 0x59,
+    RemoteTemp4NFactor = 0x59,
     RemoteTemp4Limit1 = 0x5A,
     RemoteTemp4Limit2 = 0x5B,
     RemoteTemp5Offset = 0x60,
-    RemoteTemp5Compensation = 0x61,
+    RemoteTemp5NFactor = 0x61,
     RemoteTemp5Limit1 = 0x62,
     RemoteTemp5Limit2 = 0x63,
     RemoteTemp6Offset = 0x68,
-    RemoteTemp6Compensation = 0x69,
+    RemoteTemp6NFactor = 0x69,
     RemoteTemp6Limit1 = 0x6A,
     RemoteTemp6Limit2 = 0x6B,
     RemoteTemp7Offset = 0x70,
-    RemoteTemp7Compensation = 0x71,
+    RemoteTemp7NFactor = 0x71,
     RemoteTemp7Limit1 = 0x72,
     RemoteTemp7Limit2 = 0x73,
     RemoteTemp8Offset = 0x78,
-    RemoteTemp8Compensation = 0x79,
+    RemoteTemp8NFactor = 0x79,
     RemoteTemp8Limit1 = 0x7A,
     RemoteTemp8Limit2 = 0x7B,
     LocalTempBlockRead = 0x80,
-    RemoteTemp1BlockRead = 0x81,
-    RemoteTemp2BlockRead = 0x82,
-    RemoteTemp3BlockRead = 0x83,
-    RemoteTemp4BlockRead = 0x84,
-    RemoteTemp5BlockRead = 0x85,
-    RemoteTemp6BlockRead = 0x86,
-    RemoteTemp7BlockRead = 0x87,
-    RemoteTemp8BlockRead = 0x88,
-    LockRegister = 0xC4,
-    ManufacturerID = 0xFE,
-    ProductID = 0xFF,
-}
-
-/// Convert ideality factor (η) to TMP468 register value for bits 15–8 of register 0x10.
-pub fn eta_to_register_value(eta: f32) -> i8 {
-    // TMP468 resolution is 0.000483 per LSB around base 1.008
-    const BASE_ETA: f32 = 1.008;
-    const LSB_STEP: f32 = 0.000483;
-
-    // Compute signed 8-bit register value
-    let val = ((BASE_ETA - eta) / LSB_STEP).round() as i16;
-
-    // Clamp to valid i8 range
-    val.clamp(-128, 127) as i8
-}
-
-/// Convert TMP468 register value (signed 8-bit from bits 15–8 of register 0x10) to ideality factor η.
-pub fn register_value_to_eta(register_value: i8) -> f32 {
-    const BASE_ETA: f32 = 1.008;
-    const LSB_STEP: f32 = 0.000483;
-
-    BASE_ETA - (register_value as f32 * LSB_STEP)
+    Lock = 0xC4,
+    ManufacturerId = 0xFE,
+    DeviceId = 0xFF,
 }
 
 #[cfg(any(feature = "async", feature = "sync"))]
@@ -129,15 +141,41 @@ impl From<Register> for u8 {
     }
 }
 
-/// Device Satuts.
-#[derive(Debug, Clone, Copy, Default)]
+// η-factor correction (datasheet §7.6.1.8, Equations 2 and 3). The register
+// holds NADJUST, an 8-bit two's-complement value in bits 15:8, related to the
+// effective ideality factor by `η = (η0 * 2088) / (2088 + NADJUST)` where the
+// power-on η0 is 1.008. This is a reciprocal relationship, not linear.
+const ETA_POR: f32 = 1.008;
+const ETA_DEN: f32 = 2088.0;
+const ETA_NUM: f32 = ETA_POR * ETA_DEN; // 2104.704
+
+/// Convert an effective ideality factor (η) into the signed `NADJUST` value for
+/// the η-Factor Correction register (bits 15:8). The result is clamped to the
+/// representable range −128..=127 (η ≈ 1.0738..=0.9502).
+pub fn eta_to_register_value(eta: f32) -> i8 {
+    if eta <= 0.0 {
+        return i8::MAX;
+    }
+    let nadjust = libm::roundf(ETA_NUM / eta - ETA_DEN);
+    nadjust.clamp(i8::MIN as f32, i8::MAX as f32) as i8
+}
+
+/// Convert a signed `NADJUST` register value (bits 15:8 of the η-Factor
+/// Correction register) into the effective ideality factor η.
+pub fn register_value_to_eta(register_value: i8) -> f32 {
+    ETA_NUM / (ETA_DEN + register_value as f32)
+}
+
+/// Per-comparator THERM status (one set of flags for THERM, one for THERM2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 pub struct Status {
     pub therm1_status: ThermStatus,
     pub therm2_status: ThermStatus,
 }
-/// Device Satuts.
-#[derive(Debug, Clone, Copy, Default)]
+
+/// Decoded THERM/THERM2 status register: which channels exceed their limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt-03", derive(defmt::Format))]
 pub struct ThermStatus {
     pub local_temp_exceeded: bool,
@@ -152,6 +190,7 @@ pub struct ThermStatus {
 }
 
 impl From<u16> for ThermStatus {
+    // Bit 7 = local (LTH), bits 8..=15 = remote 1..=8 (datasheet Tables 5/6).
     fn from(s: u16) -> Self {
         Self {
             local_temp_exceeded: (s & (1 << 7)) != 0,
@@ -167,10 +206,18 @@ impl From<u16> for ThermStatus {
     }
 }
 
-/// An TMP468 sensor on the I2C bus `I`.
+/// Decode a raw 16-bit temperature/offset register value into degrees Celsius.
 ///
-/// The address of the sensor will be `DEFAULT_ADDRESS` from this package,
-/// unless there is some kind of special address translating hardware in use.
+/// The 13-bit signed value occupies bits 15:3, with 0.0625 °C per LSB.
+fn raw_to_celsius(raw: u16) -> f32 {
+    ((raw as i16) >> 3) as f32 * TEMP_LSB_C
+}
+
+/// A TMP468 sensor on the I2C bus `I`.
+///
+/// Construct with [`TMP468::new`] (default address) or
+/// [`TMP468::with_address`]. The device is contacted lazily on the first
+/// read/write; call [`TMP468::check_id`] to verify the part is present.
 #[maybe_async_cfg::maybe(
     sync(feature = "sync", self = "TMP468"),
     async(feature = "async", keep_self)
@@ -189,271 +236,328 @@ pub struct AsyncTMP468<I> {
     async(feature = "async", keep_self)
 )]
 impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
-    /// Check the TMP468 its Product ID.
-    async fn check_id(&mut self) -> Result<&mut Self, I::Error> {
+    /// Create a driver using [`DEFAULT_ADDRESS`].
+    pub async fn new(i2c: I) -> Result<Self, I::Error> {
+        Self::with_address(i2c, DEFAULT_ADDRESS).await
+    }
+
+    /// Create a driver bound to an explicit 7-bit I2C `address`.
+    pub async fn with_address(i2c: I, address: u8) -> Result<Self, I::Error> {
+        trace!("new @0x{:x}", address);
+        Ok(Self { i2c, address })
+    }
+
+    /// Read the manufacturer ID register (`0xFE`); a TMP468 returns
+    /// [`MANUFACTURER_ID`] (`0x5449`).
+    pub async fn manufacturer_id(&mut self) -> Result<u16, I::Error> {
+        self.read_reg(Register::ManufacturerId).await
+    }
+
+    /// Read the device ID register (`0xFF`). The high byte is the silicon
+    /// revision; the low 12 bits identify the part ([`DEVICE_ID`] `& 0x0FFF`).
+    pub async fn device_id(&mut self) -> Result<u16, I::Error> {
+        self.read_reg(Register::DeviceId).await
+    }
+
+    /// Verify the device on the bus is a TMP468 by checking its manufacturer ID.
+    ///
+    /// Returns [`Error::InvalidID`] if the ID does not match.
+    pub async fn check_id(&mut self) -> Result<(), I::Error> {
         trace!("check_id");
-        match self.read_reg(Register::ProductID).await? {
-            TMP468_PRODUCT_ID => Ok(self),
+        match self.manufacturer_id().await? {
+            MANUFACTURER_ID => Ok(()),
             _ => Err(Error::InvalidID),
         }
     }
 
-    /// Get the curent status.
+    /// Read the current THERM and THERM2 status (which channels are over limit).
     pub async fn status(&mut self) -> Result<Status, I::Error> {
         trace!("status");
         let t1 = self.read_reg(Register::Therm1Status).await?;
         let t2 = self.read_reg(Register::Therm2Status).await?;
-        debug!(
-            "status: Therm1Status=0x{:02x}, Therm2Status=0x{:02x}",
-            t1, t2
-        );
+        debug!("status: Therm1=0x{:04x}, Therm2=0x{:04x}", t1, t2);
         Ok(Status {
-            therm1_status: ThermStatus::from(t1 as u16),
-            therm2_status: ThermStatus::from(t2 as u16),
+            therm1_status: ThermStatus::from(t1),
+            therm2_status: ThermStatus::from(t2),
         })
     }
 
-    /// read_reg read a register value.
-    async fn read_reg<REG: Into<u8>>(&mut self, reg: REG) -> Result<u16, I::Error> {
-        trace!("read_reg");
-        let mut buf = [0x00; 2];
-        let reg = reg.into();
-        self.i2c
-            .write_read(self.address, &[reg], &mut buf)
-            .await
-            .map_err(Error::I2c)?;
-        info!("R @0x{:x}={:x?}", reg, buf);
-        Ok(u16::from_be_bytes(buf))
-    }
-
-    /// write_reg blindly write a single register with a fixed value.
-    async fn write_reg<REG: Into<u8>>(&mut self, reg: REG, value: u16) -> Result<(), I::Error> {
-        trace!("write_reg");
-        let reg = reg.into();
-        info!("W @0x{:x}={:x}", reg, value);
-        self.i2c
-            .write(
-                self.address,
-                &[reg, (value >> 8) as u8, (value & 0xFF) as u8],
-            )
-            .await
-            .map_err(Error::I2c)
-    }
-
-    /// Return the underlying I2C device
-    pub fn release(self) -> I {
-        self.i2c
-    }
-
-    /// Destroys this driver and releases the I2C bus `I`.
-    pub fn destroy(self) -> Self {
-        self
-    }
-}
-
-#[maybe_async_cfg::maybe(
-    sync(
-        feature = "sync",
-        self = "TMP468",
-        idents(AsyncI2c(sync = "I2c"), AsyncErrorType(sync = "ErrorType"))
-    ),
-    async(feature = "async", keep_self)
-)]
-impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
-    /// Initializes the TMP468 driver.
-    ///
-    /// This consumes the I2C bus `I`. The address will almost always
-    /// be `DEFAULT_ADDRESS` from this crate.
-    pub async fn with_address(i2c: I, address: u8) -> Result<Self, I::Error> {
-        let tmp468 = AsyncTMP468 { i2c, address };
-        trace!("new");
-        // tmp468.check_id().await?;
-        Ok(tmp468)
-    }
-    pub async fn new(i2c: I) -> Result<Self, I::Error> {
-        AsyncTMP468::with_address(i2c, TMP468Address::default() as u8).await
-    }
-
-    /// Read the current local temperature value in degree Celsius.
-    ///
-    /// Range is -255~255.9375°C with 0.0625°C resolution
+    /// Read the local (channel 0) temperature in degrees Celsius.
     pub async fn local_temp(&mut self) -> Result<f32, I::Error> {
         trace!("local_temp");
-        let val = self.read_reg(Register::LocalTemp).await?;
-        Ok(val as f32 * 0.0625)
+        let raw = self.read_reg(Register::LocalTemp).await?;
+        Ok(raw_to_celsius(raw))
     }
 
-    /// Read the current remote temperature value in degree Celsius.
+    /// Read a single channel's temperature in degrees Celsius.
     ///
-    /// Range is -255~255.9375°C with 0.0625°C resolution
-    /// Channel is 0~8.
-    /// Channel 0 is the local temperature.
+    /// `channel` is 0..=8, where 0 is the local sensor and 1..=8 are the remote
+    /// channels (the channel number is also the register pointer).
     pub async fn remote_temp(&mut self, channel: u8) -> Result<f32, I::Error> {
         trace!("remote_temp");
-        if !(0..=8).contains(&channel) {
+        if channel > 8 {
             return Err(Error::InvalidValue);
         }
-        let val = self.read_reg(channel).await?;
-        Ok(val as f32 * 0.0625)
+        let raw = self.read_reg(channel).await?;
+        Ok(raw_to_celsius(raw))
     }
 
-    /// Read all temperature values in degree Celsius.
-    pub async fn all_temps(&mut self) -> Result<[f32; 9], I::Error> {
+    /// Read all nine temperatures (local + 8 remote) in a single block read.
+    ///
+    /// Index 0 is the local sensor, indices 1..=8 the remote channels.
+    pub async fn all_temps(&mut self) -> Result<[f32; CHANNEL_COUNT], I::Error> {
         trace!("all_temps");
-        let mut temps = [0; 18]; // 9 temperatures, each 2 bytes
+        let mut raw = [0u8; CHANNEL_COUNT * 2];
         self.i2c
             .write_read(
                 self.address,
                 &[Register::LocalTempBlockRead as u8],
-                &mut temps,
+                &mut raw,
             )
             .await
             .map_err(Error::I2c)?;
-        debug!("all_temps: {:?}", temps);
-        let mut parsed_temps = [0.0; 9];
-        for (i, raw) in temps.chunks(2).enumerate() {
-            let temp = i16::from_be_bytes([raw[0], raw[1]]) >> 3;
-            parsed_temps[i] = temp as f32 * 0.0625;
+        debug!("all_temps raw: {:?}", raw);
+        let mut temps = [0.0; CHANNEL_COUNT];
+        for (out, word) in temps.iter_mut().zip(raw.chunks_exact(2)) {
+            *out = raw_to_celsius(u16::from_be_bytes([word[0], word[1]]));
         }
-        Ok(parsed_temps)
+        Ok(temps)
     }
+
+    /// Set the η-factor (ideality) correction for a remote channel (1..=8).
     pub async fn set_n_factor(&mut self, channel: u8, factor: f32) -> Result<(), I::Error> {
-        trace!("calibrate_remote_temp");
-        if !(1..=8).contains(&channel) {
-            return Err(Error::InvalidValue);
-        }
-        let reg_offset = Register::RemoteTemp1Compensation as u8 + (channel - 1) * 8;
-        debug!(
-            "calibrate_remote_temp: channel={}, factor={}",
-            channel, factor
-        );
-        self.write_reg(
-            reg_offset,
-            (eta_to_register_value(factor) as u16).swap_bytes(),
-        )
-        .await
-        .map_err(Error::I2c);
-        Ok(())
+        trace!("set_n_factor ch={} factor={}", channel, factor);
+        let reg = remote_block_reg(channel, RemoteBlock::NFactor)?;
+        // NADJUST is an 8-bit two's-complement value in bits 15:8.
+        let value = (eta_to_register_value(factor) as u8 as u16) << 8;
+        self.write_reg(reg, value).await
     }
+
+    /// Read the η-factor (ideality) correction for a remote channel (1..=8).
     pub async fn read_n_factor(&mut self, channel: u8) -> Result<f32, I::Error> {
-        trace!("read_n_factor");
-        if !(1..=8).contains(&channel) {
-            return Err(Error::InvalidValue);
-        }
-        let reg_offset = Register::RemoteTemp1Compensation as u8 + (channel - 1) * 8;
-        let resp = self.read_reg(reg_offset).await.map_err(Error::I2c).unwrap();
-        let factor = register_value_to_eta((resp >> 8) as i8);
-        debug!("read_n_factor: channel={}, factor={}", channel, factor);
-
-        Ok(factor)
+        trace!("read_n_factor ch={}", channel);
+        let reg = remote_block_reg(channel, RemoteBlock::NFactor)?;
+        let raw = self.read_reg(reg).await?;
+        Ok(register_value_to_eta((raw >> 8) as i8))
     }
+
+    /// Set the temperature offset, in degrees Celsius, applied to a remote
+    /// channel (1..=8). Range is −128.0..=+127.9375 °C (0.0625 °C/LSB).
     pub async fn set_temp_offset(&mut self, channel: u8, offset_c: f32) -> Result<(), I::Error> {
-        trace!("calibrate_remote_temp");
-        if !(1..=8).contains(&channel) {
+        trace!("set_temp_offset ch={} offset={}", channel, offset_c);
+        let reg = remote_block_reg(channel, RemoteBlock::Offset)?;
+        if !(-128.0..=127.9375).contains(&offset_c) {
+            error!("offset {} out of range", offset_c);
             return Err(Error::InvalidValue);
         }
-        let reg_offset = Register::RemoteTemp1Offset as u8 + (channel - 1) * 8;
-
-        if offset_c < -128.0 || offset_c > 127.9375 {
-            error!("Offset out of range");
-            return Err(Error::InvalidValue);
-        }
-
-        // Convert °C to register steps (0.0625 °C per LSB)
-        let mut raw = (offset_c / 0.0625).round() as i16;
-
-        // Ensure proper two's complement for 12 bits
-        if raw < -2048 || raw > 2047 {
-            error!("Offset out of 12-bit range");
-            return Err(Error::InvalidValue);
-        }
-        // info!("Raw offset value: {}", raw);
-        // info!("Binary representation: {:b}", raw);
-        // if raw < 0 {
-        //     raw = (1 << 12) + raw; // two's complement
-        // }
-        // info!("Two's complement raw value: {}", raw);
-        //
-        // // Align to upper 12 bits (lower 3 bits always zero)
-        // let reg_value: u16 = (raw as u16) << 3;
-        // info!("Register value to write: 0x{:04X}", reg_value);
-        //
-        let reg_value: u16 = (raw << 3) as u16;
-        info!("Register value to write: 0x{:04X}", reg_value);
-        info!(
-            "set_temp_offset: channel={}, offset_c={}",
-            channel, offset_c
-        );
-        self.write_reg(reg_offset, reg_value)
-            .await
-            .map_err(Error::I2c);
-        Ok(())
+        // 13-bit value in bits 15:3, 0.0625 °C/LSB, two's complement.
+        let raw = libm::roundf(offset_c / TEMP_LSB_C) as i16;
+        let value = (raw << 3) as u16;
+        self.write_reg(reg, value).await
     }
+
+    /// Read the temperature offset of a remote channel (1..=8), in °C.
     pub async fn read_temp_offset(&mut self, channel: u8) -> Result<f32, I::Error> {
-        trace!("read_n_factor");
-        if !(1..=8).contains(&channel) {
-            return Err(Error::InvalidValue);
-        }
-        let reg_offset = Register::RemoteTemp1Offset as u8 + (channel - 1) * 8;
-        let resp = self.read_reg(reg_offset).await.map_err(Error::I2c).unwrap();
-        // Extract the 12-bit signed value (upper 12 bits)
-        let raw = (resp >> 3);
-        let offset = if raw & 0x800 != 0 {
-            // Negative value in two's complement
-            -(((!raw & 0xFFF) + 1) as f32 * 0.0625)
-        } else {
-            // Positive value
-            (raw as f32) * 0.0625
-        };
-        debug!("read_temp_offset: channel={}, offset_c={}", channel, offset);
-
-        Ok(offset)
+        trace!("read_temp_offset ch={}", channel);
+        let reg = remote_block_reg(channel, RemoteBlock::Offset)?;
+        let raw = self.read_reg(reg).await?;
+        Ok(raw_to_celsius(raw))
     }
 
+    /// Lock or unlock the configuration and limit registers (datasheet §7.6.1.13).
     pub async fn set_lock(&mut self, locked: bool) -> Result<(), I::Error> {
         let value = if locked { 0x5CA6 } else { 0xEB19 };
-        self.write_reg(Register::LockRegister, value)
-            .await
-            .map_err(Error::I2c)
-            .unwrap();
-        Ok(())
+        self.write_reg(Register::Lock, value).await
     }
+
+    /// Returns `true` if the configuration/limit registers are locked.
     pub async fn read_lock(&mut self) -> Result<bool, I::Error> {
-        let resp = self
-            .read_reg(Register::LockRegister)
+        match self.read_reg(Register::Lock).await? {
+            0x8000 => Ok(true),
+            0x0000 => Ok(false),
+            _ => Err(Error::InvalidValue),
+        }
+    }
+
+    /// Trigger a software reset (sets the RST bit of the Software Reset
+    /// register). Ignored while the device is in lock mode.
+    pub async fn software_reset(&mut self) -> Result<(), I::Error> {
+        self.write_reg(Register::SoftwareReset, 0x8000).await
+    }
+
+    /// Read a 16-bit register (big-endian).
+    async fn read_reg<REG: Into<u8>>(&mut self, reg: REG) -> Result<u16, I::Error> {
+        let reg = reg.into();
+        let mut buf = [0u8; 2];
+        self.i2c
+            .write_read(self.address, &[reg], &mut buf)
+            .await
+            .map_err(Error::I2c)?;
+        trace!("R @0x{:x}={:x?}", reg, buf);
+        Ok(u16::from_be_bytes(buf))
+    }
+
+    /// Write a 16-bit register (big-endian).
+    async fn write_reg<REG: Into<u8>>(&mut self, reg: REG, value: u16) -> Result<(), I::Error> {
+        let reg = reg.into();
+        trace!("W @0x{:x}={:04x}", reg, value);
+        self.i2c
+            .write(self.address, &[reg, (value >> 8) as u8, value as u8])
             .await
             .map_err(Error::I2c)
-            .unwrap();
-        if resp == 0x8000 {
-            return Ok(true);
-        } else if resp == 0x0000 {
-            return Ok(false);
-        }
-        Err(Error::InvalidValue)
+    }
+
+    /// Consume the driver and return the underlying I2C bus.
+    pub fn release(self) -> I {
+        self.i2c
     }
 }
 
-#[cfg(test)]
+/// Which per-remote-channel register to address within the 8-register block.
+#[cfg(any(feature = "async", feature = "sync"))]
+enum RemoteBlock {
+    Offset,
+    NFactor,
+}
+
+/// Compute the register pointer for a remote channel's offset / n-factor.
+///
+/// Remote channels are 1..=8; each occupies an 8-register block starting at
+/// `0x40` (offset) / `0x41` (n-factor).
+#[cfg(any(feature = "async", feature = "sync"))]
+fn remote_block_reg<E>(channel: u8, which: RemoteBlock) -> Result<u8, E> {
+    if !(1..=8).contains(&channel) {
+        return Err(Error::InvalidValue);
+    }
+    let base = match which {
+        RemoteBlock::Offset => Register::RemoteTemp1Offset as u8,
+        RemoteBlock::NFactor => Register::RemoteTemp1NFactor as u8,
+    };
+    Ok(base + (channel - 1) * 8)
+}
+
+#[cfg(all(test, feature = "sync"))]
 mod test {
-    // extern crate alloc;
     extern crate std;
 
     use super::*;
-    use embedded_hal_mock::{common::Generic, eh1::i2c};
+    use embedded_hal_mock::eh1::i2c::{Mock, Transaction};
     use std::vec;
 
-    #[test]
-    fn new_tmp468() {
-        let expectations = [i2c::Transaction::write_read(
-            TMP468Address::Ox48 as u8,
-            vec![Register::ProductID as u8],
-            vec![TMP468_PRODUCT_ID as u8, (TMP468_PRODUCT_ID >> 8) as u8],
-        )];
-        let mock = i2c::Mock::new(&expectations);
-        let tmp468: TMP468<Generic<embedded_hal_mock::eh1::i2c::Transaction>> =
-            TMP468::new(mock).unwrap();
+    const ADDR: u8 = DEFAULT_ADDRESS;
 
-        let mut mock = tmp468.release();
-        mock.done();
+    #[track_caller]
+    fn approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected ~{expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn temp_decode_matches_datasheet_table1() {
+        // (raw register, °C) pairs from Table 1.
+        approx(raw_to_celsius(0x0000), 0.0);
+        approx(raw_to_celsius(0x0008), 0.0625);
+        approx(raw_to_celsius(0x0010), 0.125);
+        approx(raw_to_celsius(0xFFF8), -0.0625);
+        approx(raw_to_celsius(0xE000), -64.0);
+    }
+
+    #[test]
+    fn eta_round_trips_against_table12() {
+        // (NADJUST, η) rows from Table 12.
+        for (n, eta) in [
+            (127i8, 0.950205),
+            (8, 1.004153),
+            (0, 1.008),
+            (-1, 1.008483),
+            (-128, 1.073829),
+        ] {
+            approx(register_value_to_eta(n), eta);
+            assert_eq!(eta_to_register_value(eta), n);
+        }
+    }
+
+    #[test]
+    fn new_does_no_bus_traffic() {
+        let i2c = Mock::new(&[]);
+        let dev = TMP468::new(i2c).unwrap();
+        dev.release().done();
+    }
+
+    #[test]
+    fn check_id_accepts_tmp468() {
+        let i2c = Mock::new(&[Transaction::write_read(
+            ADDR,
+            vec![Register::ManufacturerId as u8],
+            vec![0x54, 0x49], // big-endian 0x5449
+        )]);
+        let mut dev = TMP468::new(i2c).unwrap();
+        dev.check_id().unwrap();
+        dev.release().done();
+    }
+
+    #[test]
+    fn check_id_rejects_other_device() {
+        let i2c = Mock::new(&[Transaction::write_read(
+            ADDR,
+            vec![Register::ManufacturerId as u8],
+            vec![0x12, 0x34],
+        )]);
+        let mut dev = TMP468::new(i2c).unwrap();
+        assert_eq!(dev.check_id(), Err(Error::InvalidID));
+        dev.release().done();
+    }
+
+    #[test]
+    fn all_temps_block_read_decodes() {
+        // Local = 25 °C (0x0C80), remaining channels 0.
+        let mut payload = vec![0u8; CHANNEL_COUNT * 2];
+        payload[0] = 0x0C;
+        payload[1] = 0x80;
+        let i2c = Mock::new(&[Transaction::write_read(
+            ADDR,
+            vec![Register::LocalTempBlockRead as u8],
+            payload,
+        )]);
+        let mut dev = TMP468::new(i2c).unwrap();
+        let temps = dev.all_temps().unwrap();
+        approx(temps[0], 25.0);
+        approx(temps[8], 0.0);
+        dev.release().done();
+    }
+
+    #[test]
+    fn set_n_factor_writes_nadjust_in_high_byte() {
+        // η = 1.008483 -> NADJUST = -1 -> high byte 0xFF, low byte 0x00.
+        let i2c = Mock::new(&[Transaction::write(
+            ADDR,
+            vec![Register::RemoteTemp1NFactor as u8, 0xFF, 0x00],
+        )]);
+        let mut dev = TMP468::new(i2c).unwrap();
+        dev.set_n_factor(1, 1.008483).unwrap();
+        dev.release().done();
+    }
+
+    #[test]
+    fn set_temp_offset_is_left_justified() {
+        // -25 °C -> -400 LSB -> (-400 << 3) = 0xF380 (left-justified, bits 15:3).
+        let i2c = Mock::new(&[Transaction::write(
+            ADDR,
+            vec![Register::RemoteTemp1Offset as u8, 0xF3, 0x80],
+        )]);
+        let mut dev = TMP468::new(i2c).unwrap();
+        dev.set_temp_offset(1, -25.0).unwrap();
+        dev.release().done();
+    }
+
+    #[test]
+    fn channel_bounds_are_enforced() {
+        let i2c = Mock::new(&[]);
+        let mut dev = TMP468::new(i2c).unwrap();
+        assert_eq!(dev.set_temp_offset(0, 1.0), Err(Error::InvalidValue));
+        assert_eq!(dev.set_n_factor(9, 1.0), Err(Error::InvalidValue));
+        dev.release().done();
     }
 }

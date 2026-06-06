@@ -1,8 +1,8 @@
 [package]
-authors = ["Daniel Warloch <dan.warloch@gmai.com>"]
+authors = ["Daniel Warloch <dan.warloch@gmail.com>"]
 categories = ["embedded", "hardware-support", "no-std"]
 description = "Platform-agnostic Rust driver for the TMP468 remote and local temperature sensor."
-documentation = "https://docs.rs/tmp46x"
+documentation = "https://docs.rs/tmp468"
 edition = "2021"
 keywords = ["no-std", "embedded-hal-driver", "sensor", "temperature"]
 license = "MIT OR Apache-2.0"
@@ -15,6 +15,7 @@ version = "0.1.0"
 defmt = { version = "0.3", optional = true }
 embedded-hal = { version = "1.0", optional = true }
 embedded-hal-async = { version = "1.0", optional = true }
+libm = "0.2"
 log = { version = "0.4", optional = true }
 maybe-async-cfg = "0.2"
 rustversion = "1.0"
