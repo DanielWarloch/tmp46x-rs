@@ -364,6 +364,47 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
         Ok(raw_to_celsius(raw))
     }
 
+    /// Set a remote channel's over-temperature **THERM limit**, in °C. `which` selects
+    /// the THERM output: `1` → THERM1 (Limit1), `2` → THERM2 (Limit2). The matching
+    /// THERM pin asserts while the channel's (offset-corrected) temperature exceeds the
+    /// limit — the hardware path used to drive an over-temperature shutdown independent
+    /// of the host. Channels are `1..=8`; the limit is compared after `set_temp_offset`.
+    pub async fn set_remote_limit(
+        &mut self,
+        channel: u8,
+        which: u8,
+        limit_c: f32,
+    ) -> Result<(), I::Error> {
+        trace!("set_remote_limit ch={} which={} limit={}", channel, which, limit_c);
+        let block = match which {
+            1 => RemoteBlock::Limit1,
+            2 => RemoteBlock::Limit2,
+            _ => return Err(Error::InvalidValue),
+        };
+        let reg = remote_block_reg(channel, block)?;
+        if !(-128.0..=127.9375).contains(&limit_c) {
+            error!("limit {} out of range", limit_c);
+            return Err(Error::InvalidValue);
+        }
+        // 13-bit value in bits 15:3, 0.0625 °C/LSB, two's complement (as temp/offset).
+        let raw = libm::roundf(limit_c / TEMP_LSB_C) as i16;
+        let value = (raw << 3) as u16;
+        self.write_reg(reg, value).await
+    }
+
+    /// Read a remote channel's THERM limit (1..=8, `which` 1|2), in °C.
+    pub async fn read_remote_limit(&mut self, channel: u8, which: u8) -> Result<f32, I::Error> {
+        trace!("read_remote_limit ch={} which={}", channel, which);
+        let block = match which {
+            1 => RemoteBlock::Limit1,
+            2 => RemoteBlock::Limit2,
+            _ => return Err(Error::InvalidValue),
+        };
+        let reg = remote_block_reg(channel, block)?;
+        let raw = self.read_reg(reg).await?;
+        Ok(raw_to_celsius(raw))
+    }
+
     /// Lock or unlock the configuration and limit registers (datasheet §7.6.1.13).
     pub async fn set_lock(&mut self, locked: bool) -> Result<(), I::Error> {
         let value = if locked { 0x5CA6 } else { 0xEB19 };
@@ -418,6 +459,10 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
 enum RemoteBlock {
     Offset,
     NFactor,
+    /// THERM1 over-temperature limit (drives the THERM1 output pin).
+    Limit1,
+    /// THERM2 over-temperature limit (drives the THERM2 output pin).
+    Limit2,
 }
 
 /// Compute the register pointer for a remote channel's offset / n-factor.
@@ -432,6 +477,8 @@ fn remote_block_reg<E>(channel: u8, which: RemoteBlock) -> Result<u8, E> {
     let base = match which {
         RemoteBlock::Offset => Register::RemoteTemp1Offset as u8,
         RemoteBlock::NFactor => Register::RemoteTemp1NFactor as u8,
+        RemoteBlock::Limit1 => Register::RemoteTemp1Limit1 as u8,
+        RemoteBlock::Limit2 => Register::RemoteTemp1Limit2 as u8,
     };
     Ok(base + (channel - 1) * 8)
 }
