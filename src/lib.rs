@@ -69,6 +69,10 @@ pub const CHANNEL_COUNT: usize = 9;
 /// Temperature LSB weight in degrees Celsius (13-bit format, bits 15:3).
 const TEMP_LSB_C: f32 = 0.0625;
 
+/// Step of the THERM limit registers in degrees Celsius: they hold only bits
+/// 15:6 of the temperature format (datasheet section 7.6.1.11).
+const LIMIT_STEP_C: f32 = 0.5;
+
 /// Registers of the TMP468 sensor (complete pointer map from the datasheet).
 ///
 /// Not every entry is referenced by the driver; the full map is kept for
@@ -151,13 +155,24 @@ const ETA_NUM: f32 = ETA_POR * ETA_DEN; // 2104.704
 
 /// Convert an effective ideality factor (η) into the signed `NADJUST` value for
 /// the η-Factor Correction register (bits 15:8). The result is clamped to the
-/// representable range −128..=127 (η ≈ 1.0738..=0.9502).
+/// representable range −128..=127 (η ≈ 1.0738..=0.9502); NaN gives 0, no
+/// correction. [`TMP468::set_n_factor`] refuses such values instead.
 pub fn eta_to_register_value(eta: f32) -> i8 {
     if eta <= 0.0 {
         return i8::MAX;
     }
     let nadjust = libm::roundf(ETA_NUM / eta - ETA_DEN);
     nadjust.clamp(i8::MIN as f32, i8::MAX as f32) as i8
+}
+
+/// The `NADJUST` value for `eta`, or `None` when the register cannot hold it.
+#[cfg(any(feature = "async", feature = "sync"))]
+fn checked_nadjust(eta: f32) -> Option<i8> {
+    let nadjust = libm::roundf(ETA_NUM / eta - ETA_DEN);
+    // The first test also refuses NaN; a zero or negative factor cannot pass it.
+    (i8::MIN as f32..=i8::MAX as f32)
+        .contains(&nadjust)
+        .then_some(nadjust as i8)
 }
 
 /// Convert a signed `NADJUST` register value (bits 15:8 of the η-Factor
@@ -325,11 +340,15 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     }
 
     /// Set the η-factor (ideality) correction for a remote channel (1..=8).
+    ///
+    /// The register holds about 0.9502..=1.0738; a factor outside of that is
+    /// refused with [`Error::InvalidValue`] and nothing is written.
     pub async fn set_n_factor(&mut self, channel: u8, factor: f32) -> Result<(), I::Error> {
         trace!("set_n_factor ch={} factor={}", channel, factor);
         let reg = remote_block_reg(channel, RemoteBlock::NFactor)?;
         // NADJUST is an 8-bit two's-complement value in bits 15:8.
-        let value = (eta_to_register_value(factor) as u8 as u16) << 8;
+        let nadjust = checked_nadjust(factor).ok_or(Error::InvalidValue)?;
+        let value = (nadjust as u8 as u16) << 8;
         self.write_reg(reg, value).await
     }
 
@@ -369,13 +388,26 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     /// THERM pin asserts while the channel's (offset-corrected) temperature exceeds the
     /// limit — the hardware path used to drive an over-temperature shutdown independent
     /// of the host. Channels are `1..=8`; the limit is compared after `set_temp_offset`.
+    ///
+    /// The registers have 0.5 °C steps; the limit is rounded **down** to one, never up.
+    /// The range is −128.0..=+127.9375 °C, so the value that switches the comparison off
+    /// (255.5 °C, the power-on default) cannot be written by accident.
+    ///
+    /// The limit registers power up locked, and a locked device ignores the write: call
+    /// [`set_lock(false)`](Self::set_lock) first, and read a limit that protects hardware
+    /// back with [`read_remote_limit`](Self::read_remote_limit).
     pub async fn set_remote_limit(
         &mut self,
         channel: u8,
         which: u8,
         limit_c: f32,
     ) -> Result<(), I::Error> {
-        trace!("set_remote_limit ch={} which={} limit={}", channel, which, limit_c);
+        trace!(
+            "set_remote_limit ch={} which={} limit={}",
+            channel,
+            which,
+            limit_c
+        );
         let block = match which {
             1 => RemoteBlock::Limit1,
             2 => RemoteBlock::Limit2,
@@ -386,9 +418,9 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
             error!("limit {} out of range", limit_c);
             return Err(Error::InvalidValue);
         }
-        // 13-bit value in bits 15:3, 0.0625 °C/LSB, two's complement (as temp/offset).
-        let raw = libm::roundf(limit_c / TEMP_LSB_C) as i16;
-        let value = (raw << 3) as u16;
+        // Whole 0.5 °C steps in bits 15:6, two's complement.
+        let steps = libm::floorf(limit_c / LIMIT_STEP_C) as i16;
+        let value = (steps << 6) as u16;
         self.write_reg(reg, value).await
     }
 
@@ -597,6 +629,82 @@ mod test {
         let mut dev = TMP468::new(i2c).unwrap();
         dev.set_temp_offset(1, -25.0).unwrap();
         dev.release().done();
+    }
+
+    /// Run `f` against a driver on a mock bus that expects exactly `traffic`.
+    #[track_caller]
+    fn with_bus<R>(traffic: &[Transaction], f: impl FnOnce(&mut TMP468<Mock>) -> R) -> R {
+        let mut dev = TMP468::new(Mock::new(traffic)).unwrap();
+        let result = f(&mut dev);
+        dev.release().done();
+        result
+    }
+
+    #[test]
+    fn a_limit_is_never_rounded_up() {
+        // Limit registers hold bits 15:6 only, 0.5 degC steps (section 7.6.1.11).
+        for (limit, value) in [
+            (75.0f32, 0x2580u16),
+            (74.97, 0x2540),
+            (74.5, 0x2540),
+            (74.49, 0x2500),
+            (0.0, 0x0000),
+            (-0.1, 0xFFC0),
+            (-10.25, 0xFAC0),
+            (127.9375, 0x3FC0),
+        ] {
+            let [hi, lo] = value.to_be_bytes();
+            with_bus(
+                &[
+                    Transaction::write(ADDR, vec![Register::RemoteTemp1Limit1 as u8, hi, lo]),
+                    Transaction::write(ADDR, vec![Register::RemoteTemp8Limit2 as u8, hi, lo]),
+                ],
+                |dev| {
+                    dev.set_remote_limit(1, 1, limit).unwrap();
+                    dev.set_remote_limit(8, 2, limit).unwrap();
+                },
+            );
+            assert!(raw_to_celsius(value) <= limit);
+        }
+    }
+
+    #[test]
+    fn a_meaningless_limit_is_refused_without_traffic() {
+        // 255.5 degC would switch the comparison off.
+        with_bus(&[], |dev| {
+            for limit in [f32::NAN, f32::INFINITY, 255.5, 128.0, -128.1] {
+                assert_eq!(dev.set_remote_limit(1, 2, limit), Err(Error::InvalidValue));
+            }
+            assert_eq!(dev.set_remote_limit(1, 3, 75.0), Err(Error::InvalidValue));
+            assert_eq!(dev.set_remote_limit(9, 1, 75.0), Err(Error::InvalidValue));
+        });
+    }
+
+    #[test]
+    fn an_n_factor_the_register_cannot_hold_is_refused() {
+        with_bus(&[], |dev| {
+            for eta in [f32::NAN, f32::INFINITY, 0.0, -1.0, 0.9, 1.2] {
+                assert_eq!(dev.set_n_factor(1, eta), Err(Error::InvalidValue), "{eta}");
+            }
+        });
+    }
+
+    #[test]
+    fn every_n_factor_code_survives_the_round_trip() {
+        for code in i8::MIN..=i8::MAX {
+            let reg = Register::RemoteTemp3NFactor as u8;
+            with_bus(
+                &[
+                    Transaction::write(ADDR, vec![reg, code as u8, 0]),
+                    Transaction::write_read(ADDR, vec![reg], vec![code as u8, 0]),
+                ],
+                |dev| {
+                    let eta = register_value_to_eta(code);
+                    dev.set_n_factor(3, eta).unwrap();
+                    assert_eq!(dev.read_n_factor(3).unwrap(), eta);
+                },
+            );
+        }
     }
 
     #[test]
