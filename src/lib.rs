@@ -35,9 +35,9 @@ pub const DEFAULT_ADDRESS: u8 = TMP468Address::Gnd as u8;
 
 /// Manufacturer ID returned by register `0xFE` (revision-independent).
 pub const MANUFACTURER_ID: u16 = 0x5449;
-/// Device ID returned by register `0xFF`. The most-significant byte encodes the
-/// silicon revision (`0x04` for the first release), so compare the low 12 bits
-/// (`id & 0x0FFF == 0x0468`) for a revision-independent match.
+/// Device ID returned by register `0xFF` of the first release. The high byte is the
+/// silicon revision, so only the low byte (`0x68`) identifies the part. The
+/// four-channel TMP464 has the same low byte and reads `0x1468`.
 pub const DEVICE_ID: u16 = 0x0468;
 
 /// Selectable 7-bit I2C addresses, chosen by the `ADD` pin connection
@@ -221,6 +221,16 @@ impl From<u16> for ThermStatus {
     }
 }
 
+/// Bits that always report 0, by register format (datasheet Table 3).
+#[cfg(any(feature = "async", feature = "sync"))]
+mod reserved {
+    pub const TEMPERATURE: u16 = 0x0007;
+    pub const LIMIT: u16 = 0x003F;
+    pub const N_FACTOR: u16 = 0x00FF;
+    pub const THERM_STATUS: u16 = 0x007F;
+    pub const OPEN_STATUS: u16 = 0x00FF;
+}
+
 /// Decode a raw 16-bit temperature/offset register value into degrees Celsius.
 ///
 /// The 13-bit signed value occupies bits 15:3, with 0.0625 °C per LSB.
@@ -269,27 +279,35 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     }
 
     /// Read the device ID register (`0xFF`). The high byte is the silicon
-    /// revision; the low 12 bits identify the part ([`DEVICE_ID`] `& 0x0FFF`).
+    /// revision, the low byte identifies the part (see [`DEVICE_ID`]).
     pub async fn device_id(&mut self) -> Result<u16, I::Error> {
         self.read_reg(Register::DeviceId).await
     }
 
-    /// Verify the device on the bus is a TMP468 by checking its manufacturer ID.
+    /// Verify that the device on the bus is a TMP468 of any revision, by its
+    /// manufacturer ID and the low byte of its device ID.
     ///
-    /// Returns [`Error::InvalidID`] if the ID does not match.
+    /// Returns [`Error::InvalidID`] if either does not match. A TMP464 passes too; read
+    /// [`device_id`](Self::device_id) where the two must be told apart.
     pub async fn check_id(&mut self) -> Result<(), I::Error> {
         trace!("check_id");
-        match self.manufacturer_id().await? {
-            MANUFACTURER_ID => Ok(()),
-            _ => Err(Error::InvalidID),
+        if self.manufacturer_id().await? != MANUFACTURER_ID
+            || self.device_id().await? & 0x00FF != DEVICE_ID & 0x00FF
+        {
+            return Err(Error::InvalidID);
         }
+        Ok(())
     }
 
     /// Read the current THERM and THERM2 status (which channels are over limit).
     pub async fn status(&mut self) -> Result<Status, I::Error> {
         trace!("status");
-        let t1 = self.read_reg(Register::Therm1Status).await?;
-        let t2 = self.read_reg(Register::Therm2Status).await?;
+        let t1 = self
+            .read_checked(Register::Therm1Status, reserved::THERM_STATUS)
+            .await?;
+        let t2 = self
+            .read_checked(Register::Therm2Status, reserved::THERM_STATUS)
+            .await?;
         debug!("status: Therm1=0x{:04x}, Therm2=0x{:04x}", t1, t2);
         Ok(Status {
             therm1_status: ThermStatus::from(t1),
@@ -297,10 +315,21 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
         })
     }
 
+    /// Which remote channels have an open circuit: bit 0 = channel 1 ... bit 7 =
+    /// channel 8. The temperature of an open channel is meaningless.
+    pub async fn open_channels(&mut self) -> Result<u8, I::Error> {
+        let raw = self
+            .read_checked(Register::RemoteChannelOpenStatus, reserved::OPEN_STATUS)
+            .await?;
+        Ok((raw >> 8) as u8)
+    }
+
     /// Read the local (channel 0) temperature in degrees Celsius.
     pub async fn local_temp(&mut self) -> Result<f32, I::Error> {
         trace!("local_temp");
-        let raw = self.read_reg(Register::LocalTemp).await?;
+        let raw = self
+            .read_checked(Register::LocalTemp, reserved::TEMPERATURE)
+            .await?;
         Ok(raw_to_celsius(raw))
     }
 
@@ -313,13 +342,18 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
         if channel > 8 {
             return Err(Error::InvalidValue);
         }
-        let raw = self.read_reg(channel).await?;
+        let raw = self.read_checked(channel, reserved::TEMPERATURE).await?;
         Ok(raw_to_celsius(raw))
     }
 
     /// Read all nine temperatures (local + 8 remote) in a single block read.
     ///
-    /// Index 0 is the local sensor, indices 1..=8 the remote channels.
+    /// Index 0 is the local sensor, indices 1..=8 the remote channels. If one word of
+    /// the block is not a reading, the whole block is [`Error::InvalidValue`].
+    ///
+    /// A channel reads exactly 0 °C until its first conversion after power-up is
+    /// complete, and −256 °C when its diode is shorted. For an open one see
+    /// [`open_channels`](Self::open_channels).
     pub async fn all_temps(&mut self) -> Result<[f32; CHANNEL_COUNT], I::Error> {
         trace!("all_temps");
         let mut raw = [0u8; CHANNEL_COUNT * 2];
@@ -334,7 +368,11 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
         debug!("all_temps raw: {:?}", raw);
         let mut temps = [0.0; CHANNEL_COUNT];
         for (out, word) in temps.iter_mut().zip(raw.chunks_exact(2)) {
-            *out = raw_to_celsius(u16::from_be_bytes([word[0], word[1]]));
+            let raw = u16::from_be_bytes([word[0], word[1]]);
+            if raw & reserved::TEMPERATURE != 0 {
+                return Err(Error::InvalidValue);
+            }
+            *out = raw_to_celsius(raw);
         }
         Ok(temps)
     }
@@ -356,7 +394,7 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     pub async fn read_n_factor(&mut self, channel: u8) -> Result<f32, I::Error> {
         trace!("read_n_factor ch={}", channel);
         let reg = remote_block_reg(channel, RemoteBlock::NFactor)?;
-        let raw = self.read_reg(reg).await?;
+        let raw = self.read_checked(reg, reserved::N_FACTOR).await?;
         Ok(register_value_to_eta((raw >> 8) as i8))
     }
 
@@ -379,7 +417,7 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     pub async fn read_temp_offset(&mut self, channel: u8) -> Result<f32, I::Error> {
         trace!("read_temp_offset ch={}", channel);
         let reg = remote_block_reg(channel, RemoteBlock::Offset)?;
-        let raw = self.read_reg(reg).await?;
+        let raw = self.read_checked(reg, reserved::TEMPERATURE).await?;
         Ok(raw_to_celsius(raw))
     }
 
@@ -393,7 +431,8 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     /// The range is −128.0..=+127.9375 °C, so the value that switches the comparison off
     /// (255.5 °C, the power-on default) cannot be written by accident.
     ///
-    /// The limit registers power up locked, and a locked device ignores the write: call
+    /// The limit registers power up locked, and a locked device refuses the write (it does
+    /// not acknowledge the data, which most buses report as an error): call
     /// [`set_lock(false)`](Self::set_lock) first, and read a limit that protects hardware
     /// back with [`read_remote_limit`](Self::read_remote_limit).
     pub async fn set_remote_limit(
@@ -433,11 +472,12 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
             _ => return Err(Error::InvalidValue),
         };
         let reg = remote_block_reg(channel, block)?;
-        let raw = self.read_reg(reg).await?;
+        let raw = self.read_checked(reg, reserved::LIMIT).await?;
         Ok(raw_to_celsius(raw))
     }
 
-    /// Lock or unlock the configuration and limit registers (datasheet §7.6.1.13).
+    /// Lock or unlock the configuration, limit, offset and η-factor registers (datasheet
+    /// §7.6.1.13). The device powers up locked.
     pub async fn set_lock(&mut self, locked: bool) -> Result<(), I::Error> {
         let value = if locked { 0x5CA6 } else { 0xEB19 };
         self.write_reg(Register::Lock, value).await
@@ -456,6 +496,22 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
     /// register). Ignored while the device is in lock mode.
     pub async fn software_reset(&mut self) -> Result<(), I::Error> {
         self.write_reg(Register::SoftwareReset, 0x8000).await
+    }
+
+    /// Read a register whose bits in `reserved` always report 0.
+    ///
+    /// A 1 in one of them means that the device did not send the word: a bus that
+    /// nobody drives reads as all ones, for example when the device loses power in
+    /// the middle of a transfer.
+    async fn read_checked<REG: Into<u8>>(
+        &mut self,
+        reg: REG,
+        reserved: u16,
+    ) -> Result<u16, I::Error> {
+        match self.read_reg(reg).await? {
+            raw if raw & reserved != 0 => Err(Error::InvalidValue),
+            raw => Ok(raw),
+        }
     }
 
     /// Read a 16-bit register (big-endian).
@@ -566,27 +622,27 @@ mod test {
     }
 
     #[test]
-    fn check_id_accepts_tmp468() {
-        let i2c = Mock::new(&[Transaction::write_read(
-            ADDR,
-            vec![Register::ManufacturerId as u8],
-            vec![0x54, 0x49], // big-endian 0x5449
-        )]);
-        let mut dev = TMP468::new(i2c).unwrap();
-        dev.check_id().unwrap();
-        dev.release().done();
-    }
-
-    #[test]
-    fn check_id_rejects_other_device() {
-        let i2c = Mock::new(&[Transaction::write_read(
-            ADDR,
-            vec![Register::ManufacturerId as u8],
-            vec![0x12, 0x34],
-        )]);
-        let mut dev = TMP468::new(i2c).unwrap();
-        assert_eq!(dev.check_id(), Err(Error::InvalidID));
-        dev.release().done();
+    fn check_id_tells_the_part_from_others_of_the_same_maker() {
+        let id = |reg: Register, id: u16| {
+            Transaction::write_read(ADDR, vec![reg as u8], id.to_be_bytes().to_vec())
+        };
+        // All parts of the maker share the manufacturer ID.
+        for (device, result) in [
+            (0x0468, Ok(())),
+            (0x0568, Ok(())),
+            (0x0575, Err(Error::InvalidID)),
+        ] {
+            with_bus(
+                &[
+                    id(Register::ManufacturerId, MANUFACTURER_ID),
+                    id(Register::DeviceId, device),
+                ],
+                |dev| assert_eq!(dev.check_id(), result),
+            );
+        }
+        with_bus(&[id(Register::ManufacturerId, 0xFFFF)], |dev| {
+            assert_eq!(dev.check_id(), Err(Error::InvalidID))
+        });
     }
 
     #[test]
@@ -705,6 +761,77 @@ mod test {
                 },
             );
         }
+    }
+
+    #[test]
+    fn an_undriven_bus_is_not_a_reading() {
+        // The device lost power after it acknowledged its address: all ones.
+        let ones = |reg: u8| Transaction::write_read(ADDR, vec![reg], vec![0xFF, 0xFF]);
+        with_bus(
+            &[
+                ones(Register::LocalTemp as u8),
+                ones(Register::RemoteTemp4 as u8),
+                ones(Register::RemoteTemp4Offset as u8),
+                ones(Register::RemoteTemp4NFactor as u8),
+                ones(Register::RemoteTemp4Limit2 as u8),
+                ones(Register::Therm1Status as u8),
+                ones(Register::RemoteChannelOpenStatus as u8),
+                ones(Register::Lock as u8),
+            ],
+            |dev| {
+                assert_eq!(dev.local_temp(), Err(Error::InvalidValue));
+                assert_eq!(dev.remote_temp(4), Err(Error::InvalidValue));
+                assert_eq!(dev.read_temp_offset(4), Err(Error::InvalidValue));
+                assert_eq!(dev.read_n_factor(4), Err(Error::InvalidValue));
+                assert_eq!(dev.read_remote_limit(4, 2), Err(Error::InvalidValue));
+                assert_eq!(dev.status(), Err(Error::InvalidValue));
+                assert_eq!(dev.open_channels(), Err(Error::InvalidValue));
+                assert_eq!(dev.read_lock(), Err(Error::InvalidValue));
+            },
+        );
+    }
+
+    #[test]
+    fn a_block_read_cut_short_gives_no_temperatures() {
+        // Valid up to the high byte of the last channel, then ones.
+        let mut payload = vec![0u8; CHANNEL_COUNT * 2];
+        payload[17] = 0xFF;
+        with_bus(
+            &[Transaction::write_read(
+                ADDR,
+                vec![Register::LocalTempBlockRead as u8],
+                payload,
+            )],
+            |dev| assert_eq!(dev.all_temps(), Err(Error::InvalidValue)),
+        );
+    }
+
+    #[test]
+    fn negative_readings_and_the_unprogrammed_limit_still_decode() {
+        with_bus(
+            &[
+                Transaction::write_read(ADDR, vec![1], vec![0xFF, 0xF8]),
+                Transaction::write_read(
+                    ADDR,
+                    vec![Register::RemoteTemp1Limit1 as u8],
+                    vec![0x7F, 0xC0],
+                ),
+            ],
+            |dev| {
+                approx(dev.remote_temp(1).unwrap(), -0.0625);
+                approx(dev.read_remote_limit(1, 1).unwrap(), 255.5);
+            },
+        );
+    }
+
+    #[test]
+    fn open_channels_are_reported_from_bit_0() {
+        // Datasheet Table 7: bit 8 = remote 1 ... bit 15 = remote 8.
+        let open = with_bus(
+            &[Transaction::write_read(ADDR, vec![0x23], vec![0x81, 0x00])],
+            |dev| dev.open_channels().unwrap(),
+        );
+        assert_eq!(open, 0b1000_0001);
     }
 
     #[test]
