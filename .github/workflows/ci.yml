@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add thumbv7em-none-eabihf
+      - run: cargo fmt --all --check
+      - name: Clippy, every feature set
+        run: |
+          for features in sync async sync,async sync,async,log; do
+            cargo clippy --all-targets --no-default-features --features "$features" -- -D warnings
+          done
+          cargo clippy --no-default-features --features sync,async,defmt-03 -- -D warnings
+      - name: Tests and README examples
+        run: cargo test --features async
+      - name: Documentation
+        run: cargo doc --no-deps --features async
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Build without std
+        run: cargo build --features async --target thumbv7em-none-eabihf

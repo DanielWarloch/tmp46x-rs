@@ -21,8 +21,10 @@ async runtimes alike.
 - **Per-channel calibration** — η-factor (ideality) correction using the
   datasheet's exact reciprocal relationship, and a programmable temperature
   offset (±128 °C), for each of the eight remote channels.
-- **Status & control** — THERM / THERM2 over-limit status, configuration/limit
-  register lock, software reset, and manufacturer/device-ID identification.
+- **Over-temperature limits** — the THERM and THERM2 limit of each remote channel,
+  which drive the pins of the same name without the host.
+- **Status & control** — THERM / THERM2 over-limit status, open remote channels,
+  configuration/limit register lock, software reset, and manufacturer/device-ID identification.
 
 Register addresses and data formats follow the TMP468 datasheet (TI SBOS762B),
 vendored under [`docs/`](docs/TMP468-datasheet-SBOS762B.pdf).
@@ -30,29 +32,49 @@ vendored under [`docs/`](docs/TMP468-datasheet-SBOS762B.pdf).
 ## Usage
 
 ```rust
-use tmp468::{TMP468, DEFAULT_ADDRESS};
+use embedded_hal::i2c::I2c;
+use tmp468::{Error, Result, TMP468};
 
 // `i2c` is any `embedded-hal` 1.0 I2C bus. `new` uses DEFAULT_ADDRESS (0x48);
 // use `TMP468::with_address(i2c, addr)` for an ADD-pin-strapped address.
-let mut sensor = TMP468::new(i2c)?;
-sensor.check_id()?; // optional: verify a TMP468 is present (reads manufacturer ID)
+fn run<I: I2c>(i2c: I) -> Result<(), I::Error> {
+    let mut sensor = TMP468::new(i2c)?;
+    sensor.check_id()?; // optional: verify a TMP468 is present
 
-let local = sensor.local_temp()?; // local sensor        [°C]
-let ch3 = sensor.remote_temp(3)?; // remote channel 3    [°C]
-let all = sensor.all_temps()?; // [local, remote1..=8] [°C]
+    let _local = sensor.local_temp()?; // local sensor        [°C]
+    let _ch3 = sensor.remote_temp(3)?; // remote channel 3    [°C]
+    let _all = sensor.all_temps()?; // [local, remote1..=8] [°C]
 
-// Calibrate remote channel 1
-sensor.set_n_factor(1, 1.0067)?; // ideality factor for the remote diode
-sensor.set_temp_offset(1, -2.5)?; // -2.5 °C system offset
+    // The device powers up locked: unlock it before any of the writes below.
+    sensor.set_lock(false)?;
+
+    // Calibrate remote channel 1
+    sensor.set_n_factor(1, 1.0067)?; // ideality factor for the remote diode
+    sensor.set_temp_offset(1, -2.5)?; // -2.5 °C system offset
+
+    // Assert the THERM2 pin above 75 °C, and make sure that the limit is there
+    sensor.set_remote_limit(1, 2, 75.0)?;
+    if sensor.read_remote_limit(1, 2)? != 75.0 {
+        return Err(Error::InvalidValue);
+    }
+    sensor.set_lock(true)
+}
 ```
+
+Limits are rounded down to the 0.5 °C steps of the device, never up. A value the
+device cannot hold gives `Error::InvalidValue` and is not written, and so does a
+word that no TMP468 sends, such as the `0xFFFF` of a bus that nobody drives.
 
 With the `async` feature, use `AsyncTMP468` and `.await` each call:
 
 ```rust
-use tmp468::{AsyncTMP468, DEFAULT_ADDRESS};
+use embedded_hal_async::i2c::I2c;
+use tmp468::{AsyncTMP468, Result, CHANNEL_COUNT};
 
-let mut sensor = AsyncTMP468::new(i2c).await?;
-let all = sensor.all_temps().await?;
+async fn temperatures<I: I2c>(i2c: I) -> Result<[f32; CHANNEL_COUNT], I::Error> {
+    let mut sensor = AsyncTMP468::new(i2c).await?;
+    sensor.all_temps().await
+}
 ```
 
 ## Cargo features
@@ -64,7 +86,8 @@ let all = sensor.all_temps().await?;
 | `defmt-03` |    no   | Derive `defmt::Format` and log via `defmt` 0.3.         |
 | `log`      |    no   | Log via the `log` crate.                                |
 
-At least one of `sync` / `async` must be enabled.
+At least one of `sync` / `async` must be enabled; `defmt-03` and `log` exclude
+each other.
 
 ## Resources
 

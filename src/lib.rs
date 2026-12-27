@@ -12,11 +12,15 @@
 //! from the same source via the `sync` / `async` cargo features.
 
 #![no_std]
-#![macro_use]
 pub(crate) mod fmt;
 
 mod error;
 pub use error::{Error, Result};
+
+/// Compiles the examples of the README.
+#[cfg(all(doctest, feature = "sync", feature = "async"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
 
 #[cfg(not(any(feature = "sync", feature = "async")))]
 compile_error!("You should probably choose at least one of `sync` and `async` features.");
@@ -522,8 +526,9 @@ impl<I: AsyncI2c + AsyncErrorType> AsyncTMP468<I> {
             .write_read(self.address, &[reg], &mut buf)
             .await
             .map_err(Error::I2c)?;
-        trace!("R @0x{:x}={:x?}", reg, buf);
-        Ok(u16::from_be_bytes(buf))
+        let value = u16::from_be_bytes(buf);
+        trace!("R @0x{:x}={:04x}", reg, value);
+        Ok(value)
     }
 
     /// Write a 16-bit register (big-endian).
@@ -841,5 +846,32 @@ mod test {
         assert_eq!(dev.set_temp_offset(0, 1.0), Err(Error::InvalidValue));
         assert_eq!(dev.set_n_factor(9, 1.0), Err(Error::InvalidValue));
         dev.release().done();
+    }
+}
+
+#[cfg(all(test, feature = "async"))]
+mod async_test {
+    extern crate std;
+
+    use super::*;
+    use embedded_hal_mock::eh1::i2c::{Mock, Transaction};
+    use std::vec;
+
+    /// Both drivers come from one source; this shows that the async one works.
+    #[test]
+    fn async_driver_reads_and_writes() {
+        const ADDR: u8 = DEFAULT_ADDRESS;
+        let traffic = [
+            Transaction::write(ADDR, vec![Register::RemoteTemp1Limit2 as u8, 0x25, 0x40]),
+            Transaction::write_read(ADDR, vec![2], vec![0x0C, 0x80]),
+            Transaction::write_read(ADDR, vec![2], vec![0xFF, 0xFF]),
+        ];
+        pollster::block_on(async {
+            let mut dev = AsyncTMP468::new(Mock::new(&traffic)).await.unwrap();
+            dev.set_remote_limit(1, 2, 74.97).await.unwrap();
+            assert_eq!(dev.remote_temp(2).await, Ok(25.0));
+            assert_eq!(dev.remote_temp(2).await, Err(Error::InvalidValue));
+            dev.release().done();
+        });
     }
 }
